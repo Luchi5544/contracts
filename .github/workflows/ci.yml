@@ -18,7 +18,11 @@ on:
         type: string
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # Include the target ref so reusable workflow calls from the same caller
+  # branch but different explicit SHAs do not cancel each other. For normal
+  # push/PR runs inputs.ref is empty and github.sha is used, preserving
+  # superseded-run cancellation per branch.
+  group: ci-${{ github.ref }}-${{ inputs.ref || github.sha }}
   cancel-in-progress: true
 
 permissions:

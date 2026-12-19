@@ -116,6 +116,93 @@ def test_duplicate_discriminator_definitions_are_reported(tmp_path):
     assert all(d.line is not None for d in result.duplicates)
 
 
+def test_same_interface_name_across_contracts_passes(tmp_path):
+    contract_a = _write(
+        tmp_path / "contract_a.rs",
+        """
+        pub fn init(env: Env, admin: Address) {
+            env.storage().instance().set(&symbol_short!("admin"), &admin);
+        }
+        """,
+    )
+    docs_a = _write(
+        tmp_path / "CONTRACT_A.md",
+        """
+        ### Functions
+
+        | Function | Arguments | Returns |
+        | --- | --- | --- |
+        | init | (address) | () |
+        """,
+    )
+    contract_b = _write(
+        tmp_path / "contract_b.rs",
+        """
+        pub fn init(env: Env, admin: Address, fee: i128) {
+            env.storage().instance().set(&symbol_short!("admin"), &admin);
+            env.storage().instance().set(&symbol_short!("fee"), &fee);
+        }
+        """,
+    )
+    docs_b = _write(
+        tmp_path / "CONTRACT_B.md",
+        """
+        ### Functions
+
+        | Function | Arguments | Returns |
+        | --- | --- | --- |
+        | init | (address, i128) | () |
+        """,
+    )
+
+    result_a = check_events.check(rust_path=contract_a, docs_path=docs_a)
+    result_b = check_events.check(rust_path=contract_b, docs_path=docs_b)
+    assert result_a.duplicates == []
+    assert result_a.ok
+    assert result_b.duplicates == []
+    assert result_b.ok
+
+
+def test_duplicate_init_within_one_contract_is_reported(tmp_path):
+    rust = _write(
+        tmp_path / "contract.rs",
+        """
+        pub fn init(env: Env, admin: Address) {
+            env.storage().instance().set(&symbol_short!("admin"), &admin);
+        }
+
+        pub fn init_again(env: Env, admin: Address) {
+            env.storage().instance().set(&symbol_short!("admin"), &admin);
+        }
+        """,
+    )
+    docs = _write(
+        tmp_path / "CONTRACT.md",
+        """
+        ### Functions
+
+        | Function | Arguments | Returns |
+        | --- | --- | --- |
+        | init | (address) | () |
+        """,
+    )
+
+    result = check_events.check(rust_path=rust, docs_path=docs)
+    assert not result.ok
+    assert any("init" in d.message for d in result.duplicates)
+    assert all(d.line is not None for d in result.duplicates)
+
+
+def test_functions_table_detects_changed_argument(tmp_path):
+    rust = _write(
+        tmp_path / "contract.rs",
+        """
+        pub fn init(env: Env, admin: Address) {
+            env.storage().instance().set(&symbol_short!("admin"), &admin);
+        }
+
+        pub fn transfer(env: Env, to: Address, amount: i128) {
+            env.storage().instance().set(&symbol_short!("to"), &to);
 def test_generic_parameter_types_with_commas_are_preserved(tmp_path):
     """Issue #308: commas inside nested generic types must not split arguments."""
     rust = _write(
@@ -223,6 +310,14 @@ def test_event_field_type_with_comma_is_preserved(tmp_path):
         """,
     )
     docs = _write(
+        tmp_path / "CONTRACT.md",
+        """
+        ### Functions
+
+        | Function | Arguments | Returns |
+        | --- | --- | --- |
+        | init | (address) | () |
+        | transfer | (address, u64) | () |
         tmp_path / "EVENTS.md",
         """
         | Topic | Payload |
@@ -232,5 +327,8 @@ def test_event_field_type_with_comma_is_preserved(tmp_path):
     )
 
     result = check_events.check(rust_path=rust, docs_path=docs)
+    assert not result.ok
+    assert any("transfer" in d.message for d in result.duplicates)
+    assert not any("init" in d.message for d in result.duplicates)
     assert result.ok
     assert result.duplicates == []
