@@ -84,7 +84,19 @@ def _lint_file(path: Path) -> list[str]:
                     f"`runs-on`/`steps` (not allowed for reusable workflows)"
                 )
         elif has_runner and has_steps:
-            pass  # fully defined normal job
+            for i, step in enumerate(job["steps"]):
+                if not isinstance(step, dict):
+                    errors.append(
+                        f"{path.name}: job `{job_id}` step {i} is not a mapping"
+                    )
+                    continue
+                has_run = step.get("run") not in (None, "")
+                has_step_uses = step.get("uses") not in (None, "")
+                if not (has_run or has_step_uses):
+                    errors.append(
+                        f"{path.name}: job `{job_id}` step {i} must define "
+                        f"`run` or `uses`"
+                    )
         elif has_runner and not has_steps:
             errors.append(
                 f"{path.name}: job `{job_id}` has `runs-on` but no `steps`"

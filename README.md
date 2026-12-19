@@ -128,13 +128,15 @@ stellar network add testnet \
 stellar keys generate --global deployer
 stellar keys fund deployer --network testnet
 
+PLATFORM_ADMIN_ADDRESS=<PLATFORM_ADMIN_ADDRESS>
+
 for PKG in vault_registry access_lease subscription; do
   ID=$(stellar contract deploy \
     --wasm target/wasm32v1-none/release/$PKG.wasm \
     --source-account deployer --network testnet)
   # init is one-time and cannot be repeated — run it right after deploy.
   stellar contract invoke --id "$ID" --source-account deployer --network testnet \
-    -- init --admin <PLATFORM_ADMIN_ADDRESS>
+    -- init --admin "$PLATFORM_ADMIN_ADDRESS"
   echo "$PKG=$ID"
 done
 ```

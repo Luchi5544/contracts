@@ -21,12 +21,32 @@ VERSIONS = tuple(f"{key}_version" for key in REQUIRED_IDS)
 REQUIRED_FIELDS = REQUIRED_IDS + VERSIONS + ("network", "deployed_at")
 CONTRACT_ID = re.compile(r"^C[A-Z2-7]{55}$")
 NETWORK = re.compile(r"^(testnet|mainnet|futurenet)$")
-VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$", re.ASCII)
+VERSION = re.compile(r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$", re.ASCII)
 TIMESTAMP = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
+FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+
+
+def strip_fenced_blocks(text: str) -> str:
+    """Remove fenced code blocks so table-shaped lines inside them are ignored."""
+    out: list[str] = []
+    fence: str | None = None
+    for line in text.splitlines(keepends=True):
+        match = FENCE.match(line)
+        if fence is None:
+            if match:
+                fence = match.group(1)
+                out.append("\n")
+            else:
+                out.append(line)
+        else:
+            if match and match.group(1)[0] == fence[0] and len(match.group(1)) >= len(fence) and not line[match.end():].strip():
+                fence = None
+            out.append("\n")
+    return "".join(out)
 
 
 def check_error_tables() -> list[str]:
-    docs = (ROOT / "docs" / "CONTRACTS.md").read_text(encoding="utf-8")
+    docs = strip_fenced_blocks((ROOT / "docs" / "CONTRACTS.md").read_text(encoding="utf-8"))
     errors = []
     for slug in CONTRACTS:
         source_path = ROOT / "contracts" / slug / "src" / "lib.rs"

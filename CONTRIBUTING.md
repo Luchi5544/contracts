@@ -61,8 +61,12 @@ update the table in `GAS_OPTIMIZATION.md` if the numbers shift intentionally.
 To measure real on-chain cost, simulate against testnet with `--send=no`:
 
 ```bash
-stellar contract invoke --id <CONTRACT_ID> --source-account <KEY> \
-  --network testnet --send=no -- get --id <RESOURCE_ID>
+CONTRACT_ID="your-contract-id"
+SOURCE_ACCOUNT="your-source-account"
+RESOURCE_ID="your-resource-id"
+
+stellar contract invoke --id "$CONTRACT_ID" --source-account "$SOURCE_ACCOUNT" \
+  --network testnet --send=no -- get --id "$RESOURCE_ID"
 ```
 
 The CLI prints the simulated fee breakdown (instructions, ledger entries, etc.)

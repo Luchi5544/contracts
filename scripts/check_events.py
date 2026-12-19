@@ -34,6 +34,10 @@ ROOT = Path(__file__).resolve().parent.parent
 DOCS = ROOT / "docs" / "CONTRACTS.md"
 CONTRACTS_DIR = ROOT / "contracts"
 
+# Crates that are shared libraries rather than deployable contracts. Their
+# public helpers must never be treated as deployed endpoints.
+NON_CONTRACT_CRATES = frozenset({"common"})
+
 
 @dataclass
 class EventSpec:
@@ -59,6 +63,72 @@ class FunctionSpec:
 
 
 # ---------------------------------------------------------------------------
+# Nesting-aware helpers
+# ---------------------------------------------------------------------------
+
+_OPENERS = {"(": ")", "[": "]", "{": "}", "<": ">"}
+_CLOSERS = {")": "(", "]": "[", "}": "{", ">": "<"}
+
+
+def _split_top_level(text: str, sep: str = ",") -> list[str]:
+    """Split ``text`` on ``sep`` only where all bracket nesting is zero.
+
+    Tracks ``()``, ``[]``, ``{}`` and ``<>`` so commas inside nested generic
+    or tuple types (e.g. ``Vec<(String, Address)>``) are preserved.
+    """
+    parts: list[str] = []
+    depth = 0
+    current: list[str] = []
+    for ch in text:
+        if ch in _OPENERS:
+            depth += 1
+        elif ch in _CLOSERS:
+            if depth > 0:
+                depth -= 1
+        if ch == sep and depth == 0:
+            parts.append("".join(current))
+            current = []
+            continue
+        current.append(ch)
+    parts.append("".join(current))
+    return parts
+
+
+def _find_matching_paren(source: str, open_index: int) -> int:
+    """Return the index of the ``)`` matching ``source[open_index] == '('``.
+
+    Returns -1 when the parenthesis is never closed.
+    """
+    depth = 0
+    for idx in range(open_index, len(source)):
+        ch = source[idx]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return idx
+    return -1
+
+
+def _find_matching_brace(source: str, open_index: int) -> int:
+    """Return the index of the ``}`` matching ``source[open_index] == '{'``.
+
+    Returns -1 when the brace is never closed.
+    """
+    depth = 0
+    for idx in range(open_index, len(source)):
+        ch = source[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return idx
+    return -1
+
+
+# ---------------------------------------------------------------------------
 # Source parsing: extract event specs from Rust contract sources.
 # ---------------------------------------------------------------------------
 
@@ -75,8 +145,10 @@ STRUCT_AFTER_ATTR_RE = re.compile(
 # Matches `#[topic]` markers on struct fields.
 TOPIC_ATTR_RE = re.compile(r"#\[topic\]")
 
-# Matches a struct field: `pub name: Type,`
-FIELD_RE = re.compile(r"(?:pub\s+)?(?P<name>\w+)\s*:\s*(?P<ty>[^,]+),")
+# Matches the start of a struct field: `pub name: Type`. The type itself is
+# captured by a nesting-aware scanner so commas inside generic/tuple types
+# are preserved.
+FIELD_START_RE = re.compile(r"(?:pub\s+)?(?P<name>\w+)\s*:\s*")
 
 # Matches `#[contractevent(data_format = "map")]` style attributes.
 DATA_FORMAT_RE = re.compile(r"data_format\s*=\s*\"(?P<fmt>[^\"]+)\"")
@@ -91,6 +163,8 @@ CONTRACT_FN_RE = re.compile(
     r"\s*(?:->\s*(?P<ret>[^{]+?))?\s*\{",
     re.DOTALL,
 )
+# Matches the start of an exported contract entrypoint: `pub fn name(`.
+CONTRACT_FN_START_RE = re.compile(r"pub\s+fn\s+(?P<name>\w+)\s*\(")
 
 # Matches a single function parameter: `name: Type`.
 PARAM_RE = re.compile(r"(?:mut\s+)?(?P<name>\w+)\s*:\s*(?P<ty>.+)", re.DOTALL)
@@ -133,6 +207,38 @@ def _extract_topics(attr: str) -> list[str]:
     if not match:
         return []
     return [m.group("value") for m in STRING_LITERAL_RE.finditer(match.group("items"))]
+def _parse_struct_fields(body: str) -> list[tuple[str, str, int]]:
+    """Return [(field_name, field_type, offset)] from a struct body.
+
+    Field types are read with a nesting-aware scanner so commas inside
+    generic or tuple types are preserved.
+    """
+    fields: list[tuple[str, str, int]] = []
+    pos = 0
+    length = len(body)
+    while pos < length:
+        match = FIELD_START_RE.search(body, pos)
+        if not match:
+            break
+        name = match.group("name")
+        type_start = match.end()
+        depth = 0
+        idx = type_start
+        while idx < length:
+            ch = body[idx]
+            if ch in _OPENERS:
+                depth += 1
+            elif ch in _CLOSERS:
+                if depth > 0:
+                    depth -= 1
+            elif ch == "," and depth == 0:
+                break
+            idx += 1
+        ty = body[type_start:idx].strip()
+        if ty:
+            fields.append((name, ty, match.start()))
+        pos = idx + 1
+    return fields
 
 
 def parse_rust_events(
@@ -182,9 +288,13 @@ def parse_rust_events(
 
         # Parse fields individually: only fields carrying their own `#[topic]`
         # annotation are indexed; everything else is event data.
+        discriminator = re.search(r'topics\s*=\s*\[\s*"([^"]+)"', header)
+        if discriminator:
+            spec.topics.append(f"discriminator: {discriminator.group(1)}")
+
         previous = 0
-        for field_match in FIELD_RE.finditer(body):
-            prefix = body[previous:field_match.start()]
+        for field_name, field_type, offset in _parse_struct_fields(body):
+            prefix = body[previous:offset]
             target = spec.topics if TOPIC_ATTR_RE.search(prefix) else spec.data
             target.append(
                 f"{field_match.group('name')}: "
@@ -192,7 +302,41 @@ def parse_rust_events(
             )
             previous = field_match.end()
         events[key] = spec
+            target.append(f"{field_name}: {_normalise_type(field_type)}")
+            previous = offset + 1
+        events[name] = spec
     return events, duplicates
+
+
+def _iter_contract_functions(source: str):
+    """Yield (name, params_text, return_text, offset) for `pub fn` items.
+
+    The argument list is delimited by a balanced-parenthesis scan so nested
+    tuples/generics such as ``Vec<(String, Address)>`` do not truncate the
+    signature.
+    """
+    for match in CONTRACT_FN_START_RE.finditer(source):
+        name = match.group("name")
+        open_index = match.end() - 1
+        close_index = _find_matching_paren(source, open_index)
+        if close_index == -1:
+            continue
+        params_text = source[open_index + 1 : close_index]
+
+        rest = source[close_index + 1 :]
+        ret_text = ""
+        ret_match = re.match(r"\s*->\s*", rest)
+        if ret_match:
+            after_arrow = rest[ret_match.end() :]
+            brace_index = after_arrow.find("{")
+            if brace_index == -1:
+                continue
+            ret_text = after_arrow[:brace_index]
+        else:
+            brace_index = rest.find("{")
+            if brace_index == -1:
+                continue
+        yield name, params_text, ret_text, match.start()
 
 
 def parse_rust_functions(
@@ -207,9 +351,8 @@ def parse_rust_functions(
     functions: dict[str, FunctionSpec] = {}
     seen_at: dict[str, int] = {}
     duplicates: list[str] = []
-    for match in CONTRACT_FN_RE.finditer(source):
-        name = match.group("name")
-        line = _line_of(source, match.start())
+    for name, params_text, ret_text, offset in _iter_contract_functions(source):
+        line = _line_of(source, offset)
         if name in seen_at:
             duplicates.append(
                 f"duplicate function definition `{name}` at {origin}:{line} "
@@ -219,9 +362,9 @@ def parse_rust_functions(
         seen_at[name] = line
 
         spec = FunctionSpec()
-        raw_params = match.group("params").strip()
+        raw_params = params_text.strip()
         if raw_params:
-            for raw in re.split(r",(?![^()]*\))(?![^<>]*>)", raw_params):
+            for raw in _split_top_level(raw_params):
                 raw = raw.strip()
                 if not raw:
                     continue
@@ -233,10 +376,25 @@ def parse_rust_functions(
                     )
                 else:
                     spec.params.append(_normalise_type(raw))
-        ret = match.group("ret")
-        spec.returns = _normalise_type(ret) if ret else "()"
+        spec.returns = _normalise_type(ret_text) if ret_text.strip() else "()"
         functions[name] = spec
     return functions, duplicates
+
+
+def extract_contractimpl_blocks(source: str) -> list[str]:
+    """Return the bodies of every ``#[contractimpl]`` impl block in ``source``.
+
+    Uses a brace-balanced scan so nested blocks inside methods do not end the
+    impl block early.
+    """
+    blocks: list[str] = []
+    for match in re.finditer(r"#\[contractimpl[^\]]*\]\s*impl\b[^{]*\{", source):
+        open_index = match.end() - 1
+        close_index = _find_matching_brace(source, open_index)
+        if close_index == -1:
+            continue
+        blocks.append(source[open_index + 1 : close_index])
+    return blocks
 
 
 # ---------------------------------------------------------------------------
@@ -497,11 +655,126 @@ def parse_doc_events(text: str) -> tuple[dict[str, EventSpec], list[str]]:
     return events, duplicates
 
 
+# A documented function reference looks like:
+#
+#   ### `deposit`
+#
+#   | Param  | Type   |
+#   |--------|--------|
+#   | amount | i128   |
+#
+#   returns: i128
+#
+# The published contract reference instead groups methods in a table under a
+# `### Functions` heading:
+#
+#   ### Functions
+#
+#   | Method   | Arguments        | Returns |
+#   |----------|------------------|---------|
+#   | `deposit`| `amount: i128`   | `i128`  |
+FUNCTION_HEADING_RE = re.compile(
+    r"^#{2,4}\s+`?(?P<name>\w+)`?\s*$", re.MULTILINE
+)
+PARAM_ROW_RE = re.compile(
+    r"^\|\s*(?P<param>[^|]+?)\s*\|\s*(?P<ty>[^|]+?)\s*\|",
+    re.MULTILINE,
+)
+DOC_RETURNS_RE = re.compile(r"returns\s*:\s*(?P<ret>[^\n]+)", re.IGNORECASE)
+
+# Matches a `### Functions` heading (optionally with a contract qualifier).
+FUNCTIONS_TABLE_HEADING_RE = re.compile(
+    r"^#{2,4}\s+`?(?P<name>[\w\s-]+?)`?\s*$", re.MULTILINE
+)
+# Matches a row of a `### Functions` table: | `method` | `args` | `ret` |
+FUNCTION_TABLE_ROW_RE = re.compile(
+    r"^\|\s*`?(?P<method>\w+)`?\s*\|\s*(?P<args>[^|]*?)\s*\|\s*(?P<ret>[^|]*?)\s*\|",
+    re.MULTILINE,
+)
+# Splits a comma-separated argument list, respecting nested parens/angle brackets.
+ARG_SPLIT_RE = re.compile(r",(?![^()]*\))(?![^<>]*>)")
+
+# Controlled allowlist of non-interface prose headings that must never be
+# treated as function-reference sections. Extend deliberately, not casually.
+FUNCTION_PROSE_ALLOWLIST = frozenset(
+    {
+        "overview",
+        "events",
+        "storage",
+        "errors",
+        "notes",
+        "compatibility",
+        "security",
+        "gas",
+    }
+)
+
+
+def _parse_arg_list(raw_args: str) -> list[str]:
+    """Parse a documented argument list such as ``amount: i128, to: Address``."""
+
+    params: list[str] = []
+    raw_args = raw_args.strip()
+    if not raw_args or raw_args in {"-", "—", "none", "None"}:
+        return params
+    for raw in ARG_SPLIT_RE.split(raw_args):
+        raw = raw.strip().strip("`").strip()
+        if not raw:
+            continue
+        if ":" in raw:
+            name, ty = raw.split(":", 1)
+            params.append(f"{name.strip()}: {_normalise_type(ty)}")
+        else:
+            params.append(_normalise_type(raw))
+    return params
+
+
+def _parse_function_tables(
+    text: str,
+) -> tuple[dict[str, FunctionSpec], list[str]]:
+    """Parse `### Functions` markdown tables into FunctionSpecs."""
+
+    functions: dict[str, FunctionSpec] = {}
+    seen_at: dict[str, int] = {}
+    duplicates: list[str] = []
+    headings = list(FUNCTIONS_TABLE_HEADING_RE.finditer(text))
+    for idx, heading in enumerate(headings):
+        title = heading.group("name").strip().lower()
+        if title != "functions":
+            continue
+        start = heading.end()
+        end = headings[idx + 1].start() if idx + 1 < len(headings) else len(text)
+        section = text[start:end]
+
+        for row in FUNCTION_TABLE_ROW_RE.finditer(section):
+            method = row.group("method").strip()
+            if method.lower() in {"method", "function", "name"}:
+                continue
+            if set(method) <= {"-", ":"}:
+                continue
+            row_line = _line_of(text, start + row.start())
+            if method in seen_at:
+                duplicates.append(
+                    f"duplicate function row `{method}` at docs/CONTRACTS.md:{row_line} "
+                    f"(first listed at docs/CONTRACTS.md:{seen_at[method]})"
+                )
+                continue
+            seen_at[method] = row_line
+            ret = row.group("ret").strip().strip("`").strip()
+            spec = FunctionSpec(
+                params=_parse_arg_list(row.group("args")),
+                returns=_normalise_type(ret) if ret else "()",
+            )
+            functions[method] = spec
+    return functions, duplicates
+
+
 def parse_doc_functions(text: str) -> tuple[dict[str, FunctionSpec], list[str]]:
     """Return ({fn_name: FunctionSpec}, duplicate_errors) from the docs.
 
     Only sections that contain a `returns:` marker are treated as function
     references; prose headings in FUNCTION_PROSE_ALLOWLIST are skipped.
+    `### Functions` tables are parsed as well.
     """
 
     functions: dict[str, FunctionSpec] = {}
@@ -538,6 +811,16 @@ def parse_doc_functions(text: str) -> tuple[dict[str, FunctionSpec], list[str]]:
                 continue
             spec.params.append(f"{param}: {_normalise_type(row.group('ty'))}")
         functions[name] = spec
+
+    table_fns, table_dupes = _parse_function_tables(text)
+    for name, spec in table_fns.items():
+        if name in functions:
+            duplicates.append(
+                f"duplicate function `{name}` documented in both a section and a table"
+            )
+            continue
+        functions[name] = spec
+    duplicates.extend(table_dupes)
     return functions, duplicates
 
 
@@ -547,21 +830,24 @@ def parse_doc_functions(text: str) -> tuple[dict[str, FunctionSpec], list[str]]:
 
 
 def compare(
-    source_events: dict[str, EventSpec], doc_events: dict[str, EventSpec]
+    source_events: dict[str, EventSpec],
+    doc_events: dict[str, EventSpec],
+    contract: str | None = None,
 ) -> list[str]:
     """Compare source and documented events, matched by discriminator key."""
 
     errors: list[str] = []
+    prefix = f"{contract}: " if contract else ""
 
     for name in sorted(source_events):
         if name not in doc_events:
-            errors.append(f"event `{name}` is emitted but not documented")
+            errors.append(f"{prefix}event `{name}` is emitted but not documented")
             continue
         src = source_events[name]
         doc = doc_events[name]
         if src.signature() != doc.signature():
             errors.append(
-                f"event `{name}` payload mismatch:\n"
+                f"{prefix}event `{name}` payload mismatch:\n"
                 f"    source: topics={src.topics} data={src.data} "
                 f"data_format={src.data_format}\n"
                 f"    docs:   topics={doc.topics} data={doc.data} "
@@ -570,32 +856,35 @@ def compare(
 
     for name in sorted(doc_events):
         if name not in source_events:
-            errors.append(f"event `{name}` is documented but not emitted")
+            errors.append(f"{prefix}event `{name}` is documented but not emitted")
 
     return errors
 
 
 def compare_functions(
-    source_fns: dict[str, FunctionSpec], doc_fns: dict[str, FunctionSpec]
+    source_fns: dict[str, FunctionSpec],
+    doc_fns: dict[str, FunctionSpec],
+    contract: str | None = None,
 ) -> list[str]:
     errors: list[str] = []
+    prefix = f"{contract}: " if contract else ""
 
     for name in sorted(source_fns):
         if name not in doc_fns:
-            errors.append(f"function `{name}` is exported but not documented")
+            errors.append(f"{prefix}function `{name}` is exported but not documented")
             continue
         src = source_fns[name]
         doc = doc_fns[name]
         if src.signature() != doc.signature():
             errors.append(
-                f"function `{name}` signature mismatch:\n"
+                f"{prefix}function `{name}` signature mismatch:\n"
                 f"    source: params={src.params} returns={src.returns}\n"
                 f"    docs:   params={doc.params} returns={doc.returns}"
             )
 
     for name in sorted(doc_fns):
         if name not in source_fns:
-            errors.append(f"function `{name}` is documented but not exported")
+            errors.append(f"{prefix}function `{name}` is documented but not exported")
 
     return errors
 
@@ -609,8 +898,10 @@ def main() -> int:
     doc_events, doc_event_dupes = parse_doc_events(text)
     doc_fns, doc_fn_dupes = parse_doc_functions(text)
 
-    source_events: dict[str, EventSpec] = {}
-    source_fns: dict[str, FunctionSpec] = {}
+    # Scope parsed definitions per contract so valid interfaces can share
+    # names (e.g. `init`) across contracts without colliding.
+    source_events: dict[str, dict[str, EventSpec]] = {}
+    source_fns: dict[str, dict[str, FunctionSpec]] = {}
     errors: list[str] = []
     errors.extend(doc_event_dupes)
     errors.extend(doc_fn_dupes)
@@ -618,28 +909,62 @@ def main() -> int:
     for path in sorted(CONTRACTS_DIR.rglob("*.rs")):
         origin = str(path.relative_to(ROOT))
         source = path.read_text(encoding="utf-8")
+        contract = path.parents[1].name.replace("-", "_")
         events, event_dupes = parse_rust_events(source, origin)
-        # Only contractimpl blocks expose callable entrypoints. Different
-        # contracts can export the same name with different arguments.
-        blocks = re.findall(r"#\[contractimpl\]\s*impl\s+\w+\s*\{(.*?)^}", source, re.M | re.S)
-        fns, fn_dupes = parse_rust_functions("\n".join(blocks), origin)
         errors.extend(event_dupes)
+
+        crate_name = path.parents[1].name.replace("-", "_")
+        if crate_name in NON_CONTRACT_CRATES:
+            # Shared helper crate: no deployed endpoints to compare.
+            fns: dict[str, FunctionSpec] = {}
+            fn_dupes: list[str] = []
+        else:
+            # Only contractimpl blocks expose callable entrypoints. Different
+            # contracts can export the same name with different arguments.
+            blocks = extract_contractimpl_blocks(source)
+            fns, fn_dupes = parse_rust_functions("\n".join(blocks), origin)
         errors.extend(fn_dupes)
+        contract_events = source_events.setdefault(contract, {})
         for name, spec in events.items():
-            name = path.parents[1].name.replace("-", "_") + "__" + name
+            if name in contract_events:
+                errors.append(
+                    f"{contract}: event `{name}` defined in multiple files"
+                )
+
+        for name, spec in events.items():
+            name = crate_name + "__" + name
             if name in source_events:
                 errors.append(f"event `{name}` defined in multiple files")
                 continue
-            source_events[name] = spec
+            contract_events[name] = spec
+        contract_fns = source_fns.setdefault(contract, {})
         for name, spec in fns.items():
-            name = path.parents[1].name.replace("-", "_") + "__" + name
+            if name in contract_fns:
+                errors.append(
+                    f"{contract}: function `{name}` defined in multiple files"
+                )
+            name = crate_name + "__" + name
             if name in source_fns:
                 errors.append(f"function `{name}` defined in multiple files")
                 continue
-            source_fns[name] = spec
+            contract_fns[name] = spec
 
-    errors.extend(compare(source_events, doc_events))
-    errors.extend(compare_functions(source_fns, doc_fns))
+    for contract in sorted(source_events):
+        errors.extend(
+            compare(
+                source_events[contract],
+                doc_events.get(contract, {}),
+                contract=contract,
+            )
+        )
+    for contract in sorted(source_fns):
+        errors.extend(
+            compare_functions(
+                source_fns[contract],
+                doc_fns.get(contract, {}),
+                contract=contract,
+            )
+        )
 
     # Cross-reference each contract's documented error codes against its enum.
     errors.extend(check_error_tables())
@@ -649,8 +974,10 @@ def main() -> int:
             print(err, file=sys.stderr)
         return 1
 
+    total_events = sum(len(v) for v in source_events.values())
+    total_fns = sum(len(v) for v in source_fns.values())
     print(
-        f"ok: {len(source_events)} events and {len(source_fns)} functions match "
+        f"ok: {total_events} events and {total_fns} functions match "
         f"docs/CONTRACTS.md"
     )
     return 0
