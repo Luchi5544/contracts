@@ -132,9 +132,12 @@ def _find_matching_brace(source: str, open_index: int) -> int:
 # Source parsing: extract event specs from Rust contract sources.
 # ---------------------------------------------------------------------------
 
-# Matches `#[contractevent]` blocks and captures the struct body.
-CONTRACT_EVENT_RE = re.compile(
-    r"#\[contractevent(?:\([^)]*\))?\]\s*(?:#\[[^\]]*\]\s*)*"
+# Matches the start of a `#[contractevent...]` attribute.
+CONTRACT_EVENT_ATTR_RE = re.compile(r"#\[\s*contractevent\b")
+
+# Matches the struct declaration following a contractevent attribute.
+STRUCT_AFTER_ATTR_RE = re.compile(
+    r"\s*(?:#\[[^\]]*\]\s*)*"
     r"(?:pub\s+)?struct\s+(?P<name>\w+)\s*\{(?P<body>[^}]*)\}",
     re.DOTALL,
 )
@@ -150,6 +153,16 @@ FIELD_START_RE = re.compile(r"(?:pub\s+)?(?P<name>\w+)\s*:\s*")
 # Matches `#[contractevent(data_format = "map")]` style attributes.
 DATA_FORMAT_RE = re.compile(r"data_format\s*=\s*\"(?P<fmt>[^\"]+)\"")
 
+# Matches `topics = ["plan"]` or `topics = ["plan", "other"]` in an attribute.
+TOPICS_ARRAY_RE = re.compile(r"topics\s*=\s*\[(?P<items>[^\]]*)\]", re.DOTALL)
+STRING_LITERAL_RE = re.compile(r"\"(?P<value>[^\"]*)\"")
+
+# Matches exported contract entrypoints: `pub fn name(...) -> Ret {`.
+CONTRACT_FN_RE = re.compile(
+    r"pub\s+fn\s+(?P<name>\w+)\s*\((?P<params>(?:[^()]|\([^()]*\))*)\)"
+    r"\s*(?:->\s*(?P<ret>[^{]+?))?\s*\{",
+    re.DOTALL,
+)
 # Matches the start of an exported contract entrypoint: `pub fn name(`.
 CONTRACT_FN_START_RE = re.compile(r"pub\s+fn\s+(?P<name>\w+)\s*\(")
 
@@ -165,6 +178,35 @@ def _line_of(source: str, offset: int) -> int:
     return source.count("\n", 0, offset) + 1
 
 
+def _find_attr_end(source: str, start: int) -> int:
+    """Return the index just past the `]` closing the attribute at `start`.
+
+    Brackets are balanced so nested arrays such as `topics = ["plan"]` do not
+    terminate the attribute early. Returns -1 when the attribute is unclosed.
+    """
+
+    depth = 0
+    idx = start
+    length = len(source)
+    while idx < length:
+        ch = source[idx]
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                return idx + 1
+        idx += 1
+    return -1
+
+
+def _extract_topics(attr: str) -> list[str]:
+    """Return the string literals listed in a `topics = [...]` attribute."""
+
+    match = TOPICS_ARRAY_RE.search(attr)
+    if not match:
+        return []
+    return [m.group("value") for m in STRING_LITERAL_RE.finditer(match.group("items"))]
 def _parse_struct_fields(body: str) -> list[tuple[str, str, int]]:
     """Return [(field_name, field_type, offset)] from a struct body.
 
@@ -202,34 +244,50 @@ def _parse_struct_fields(body: str) -> list[tuple[str, str, int]]:
 def parse_rust_events(
     source: str, origin: str = "<source>"
 ) -> tuple[dict[str, EventSpec], list[str]]:
-    """Return ({event_name: EventSpec}, duplicate_errors) from a Rust file.
+    """Return ({event_key: EventSpec}, duplicate_errors) from a Rust file.
 
-    Duplicate discriminator definitions (the same event name declared more
-    than once) are reported with their source locations instead of being
-    silently overwritten.
+    Events are keyed by their explicit topic discriminator (falling back to
+    the struct name when no `topics` are configured), so renaming the struct
+    does not break matching. Duplicate discriminator definitions are reported
+    with their source locations instead of being silently overwritten.
     """
 
     events: dict[str, EventSpec] = {}
     seen_at: dict[str, int] = {}
     duplicates: list[str] = []
-    for match in CONTRACT_EVENT_RE.finditer(source):
-        name = match.group("name")
-        body = match.group("body")
-        header = source[match.start() : match.start("body")]
-        line = _line_of(source, match.start())
-
-        if name in seen_at:
-            duplicates.append(
-                f"duplicate event definition `{name}` at {origin}:{line} "
-                f"(first defined at {origin}:{seen_at[name]})"
-            )
+    for attr_match in CONTRACT_EVENT_ATTR_RE.finditer(source):
+        attr_end = _find_attr_end(source, attr_match.start())
+        if attr_end == -1:
             continue
-        seen_at[name] = line
+        attr = source[attr_match.start() : attr_end]
+        struct_match = STRUCT_AFTER_ATTR_RE.match(source, attr_end)
+        if not struct_match:
+            continue
 
-        fmt_match = DATA_FORMAT_RE.search(header)
+        struct_name = struct_match.group("name")
+        body = struct_match.group("body")
+        line = _line_of(source, attr_match.start())
+
+        fmt_match = DATA_FORMAT_RE.search(attr)
         data_format = fmt_match.group("fmt") if fmt_match else "single-value"
 
+        explicit_topics = _extract_topics(attr)
+        key = explicit_topics[0] if explicit_topics else struct_name
+
+        if key in seen_at:
+            duplicates.append(
+                f"duplicate event definition `{key}` at {origin}:{line} "
+                f"(first defined at {origin}:{seen_at[key]})"
+            )
+            continue
+        seen_at[key] = line
+
         spec = EventSpec(data_format=data_format)
+        for topic in explicit_topics:
+            spec.topics.append(f"discriminator: {topic}")
+
+        # Parse fields individually: only fields carrying their own `#[topic]`
+        # annotation are indexed; everything else is event data.
         discriminator = re.search(r'topics\s*=\s*\[\s*"([^"]+)"', header)
         if discriminator:
             spec.topics.append(f"discriminator: {discriminator.group(1)}")
@@ -238,6 +296,12 @@ def parse_rust_events(
         for field_name, field_type, offset in _parse_struct_fields(body):
             prefix = body[previous:offset]
             target = spec.topics if TOPIC_ATTR_RE.search(prefix) else spec.data
+            target.append(
+                f"{field_match.group('name')}: "
+                f"{_normalise_type(field_match.group('ty'))}"
+            )
+            previous = field_match.end()
+        events[key] = spec
             target.append(f"{field_name}: {_normalise_type(field_type)}")
             previous = offset + 1
         events[name] = spec
@@ -354,6 +418,30 @@ TABLE_ROW_RE = re.compile(
 )
 DOC_DATA_FORMAT_RE = re.compile(r"data_format\s*:\s*(?P<fmt>[\w-]+)", re.IGNORECASE)
 
+# Grouped event tables look like:
+#
+#   ### Events
+#
+#   | Event | Topics | Data |
+#   |-------|--------|------|
+#   | `register` | `(symbol_short!("register"), creator)` | `vault: Address` |
+#
+# The first column is the event discriminator; the Topics column may hold a
+# tuple whose leading element is the discriminator.
+GROUPED_EVENTS_HEADING_RE = re.compile(
+    r"^#{2,4}\s+`?Events`?\s*$", re.MULTILINE | re.IGNORECASE
+)
+GROUPED_ROW_RE = re.compile(
+    r"^\|\s*(?P<event>[^|]+?)\s*\|\s*(?P<topics>[^|]*?)\s*\|\s*(?P<data>[^|]*?)\s*\|",
+    re.MULTILINE,
+)
+SYMBOL_SHORT_RE = re.compile(r"symbol_short!\s*\(\s*\"(?P<value>[^\"]*)\"\s*\)")
+QUOTED_RE = re.compile(r"`(?P<value>[^`]+)`")
+TUPLE_ITEM_RE = re.compile(r"symbol_short!\s*\(\s*\"[^\"]*\"\s*\)|\w+")
+FIELD_ENTRY_RE = re.compile(
+    r"(?P<name>\w+)\s*:\s*(?P<ty>[^,]+)"
+)
+
 # A documented function reference looks like:
 #
 #   ### `deposit`
@@ -388,16 +476,137 @@ FUNCTION_PROSE_ALLOWLIST = frozenset(
 )
 
 
-def parse_doc_events(text: str) -> tuple[dict[str, EventSpec], list[str]]:
-    """Return ({event_name: EventSpec}, duplicate_errors) from the docs.
+def _split_top_level(text: str) -> list[str]:
+    """Split a comma-separated list, ignoring commas inside parentheses."""
 
-    Duplicate event sections and duplicate rows within a section are reported
-    with their line numbers before any set comparison.
+    items: list[str] = []
+    depth = 0
+    current: list[str] = []
+    for ch in text:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        if ch == "," and depth == 0:
+            items.append("".join(current).strip())
+            current = []
+        else:
+            current.append(ch)
+    tail = "".join(current).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _parse_grouped_topics(cell: str) -> tuple[str | None, list[str]]:
+    """Return (discriminator, topic_entries) from a grouped Topics cell.
+
+    Handles tuple topics such as `(symbol_short!("register"), creator)` where
+    the leading element is the discriminator.
+    """
+
+    raw = cell.strip()
+    if not raw:
+        return None, []
+    if raw.startswith("(") and raw.endswith(")"):
+        raw = raw[1:-1].strip()
+    parts = _split_top_level(raw)
+    discriminator: str | None = None
+    entries: list[str] = []
+    for idx, part in enumerate(parts):
+        part = part.strip()
+        if not part:
+            continue
+        sym = SYMBOL_SHORT_RE.search(part)
+        if idx == 0:
+            if sym:
+                discriminator = sym.group("value")
+                entries.append(f"discriminator: {discriminator}")
+            else:
+                quoted = QUOTED_RE.search(part)
+                if quoted:
+                    discriminator = quoted.group("value")
+                    entries.append(f"discriminator: {discriminator}")
+                else:
+                    discriminator = part.strip("`")
+                    entries.append(f"discriminator: {discriminator}")
+            continue
+        if sym:
+            entries.append(f"discriminator: {sym.group('value')}")
+        else:
+            entries.append(part.strip("`"))
+    return discriminator, entries
+
+
+def _parse_grouped_data(cell: str) -> list[str]:
+    """Return data field entries from a grouped Data cell."""
+
+    raw = cell.strip()
+    if not raw:
+        return []
+    if raw.startswith("(") and raw.endswith(")"):
+        raw = raw[1:-1].strip()
+    entries: list[str] = []
+    for part in _split_top_level(raw):
+        part = part.strip().strip("`")
+        if not part:
+            continue
+        match = FIELD_ENTRY_RE.match(part)
+        if match:
+            entries.append(
+                f"{match.group('name')}: {_normalise_type(match.group('ty'))}"
+            )
+        else:
+            entries.append(_normalise_type(part))
+    return entries
+
+
+def parse_doc_events(text: str) -> tuple[dict[str, EventSpec], list[str]]:
+    """Return ({event_key: EventSpec}, duplicate_errors) from the docs.
+
+    Supports both per-event sections with `topic`/`data` rows and grouped
+    `### Events` tables. Duplicate event sections and duplicate rows within a
+    section are reported with their line numbers before any set comparison.
     """
 
     events: dict[str, EventSpec] = {}
     seen_at: dict[str, int] = {}
     duplicates: list[str] = []
+
+    # Grouped `### Events` tables.
+    grouped_headings = list(GROUPED_EVENTS_HEADING_RE.finditer(text))
+    for idx, heading in enumerate(grouped_headings):
+        start = heading.end()
+        end = (
+            grouped_headings[idx + 1].start()
+            if idx + 1 < len(grouped_headings)
+            else len(text)
+        )
+        section = text[start:end]
+        for row in GROUPED_ROW_RE.finditer(section):
+            event_cell = row.group("event").strip()
+            if not event_cell or set(event_cell) <= {"-", ":"}:
+                continue
+            if event_cell.lower() in {"event", "name"}:
+                continue
+            row_line = _line_of(text, start + row.start())
+            discriminator, topic_entries = _parse_grouped_topics(row.group("topics"))
+            if discriminator is None:
+                discriminator = event_cell.strip("`")
+                topic_entries = [f"discriminator: {discriminator}"]
+            if discriminator in seen_at:
+                duplicates.append(
+                    f"duplicate event section `{discriminator}` at "
+                    f"docs/CONTRACTS.md:{row_line} "
+                    f"(first documented at docs/CONTRACTS.md:{seen_at[discriminator]})"
+                )
+                continue
+            seen_at[discriminator] = row_line
+            spec = EventSpec()
+            spec.topics.extend(topic_entries)
+            spec.data.extend(_parse_grouped_data(row.group("data")))
+            events[discriminator] = spec
+
     headings = list(EVENT_HEADING_RE.finditer(text))
     for idx, heading in enumerate(headings):
         name = heading.group("name")
@@ -625,6 +834,8 @@ def compare(
     doc_events: dict[str, EventSpec],
     contract: str | None = None,
 ) -> list[str]:
+    """Compare source and documented events, matched by discriminator key."""
+
     errors: list[str] = []
     prefix = f"{contract}: " if contract else ""
 
