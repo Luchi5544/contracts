@@ -67,7 +67,13 @@ Versions follow [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`)
 
 ### subscription
 
-_No interface changes in this release._
+#### Added
+- `sub_status(plan_id, subscriber)` — permissionless read-only query returning
+  `SubStatus` (`Missing`, `Active(remaining)`, or `Expired`).
+- `check_subscriptions(queries)` — permissionless batch read returning an
+  index-aligned `Vec<SubStatus>` for up to 50 pairs. Empty batches return
+  `SubNotFound`; batches larger than 50 return `BatchTooLarge`.
+- `SubStatus` contract type and `Error::BatchTooLarge` (code 14).
 
 ---
 
