@@ -58,6 +58,12 @@ Versions follow [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`)
 - `set_admin` is now **deprecated** in favour of the two-step flow.  It
   remains callable for backwards compatibility but also clears any outstanding
   pending-admin proposal.
+- `DataKey::PendingAdmin` now stores
+  `PendingAdminProposal { pending_admin: Address, deadline: u32 }` instead of a
+  bare `Address`. The deadline is inclusive (acceptance is valid through that
+  ledger), and outstanding proposals encoded by the old layout must be
+  resolved before upgrading. See the [PendingAdmin migration note in the
+  contract reference](docs/CONTRACTS.md#pendingadmin-storage-layout-change-migration-note).
 
 ### subscription
 
