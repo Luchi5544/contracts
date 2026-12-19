@@ -7,9 +7,8 @@ payloads (issue #242).
 
 import importlib.util
 import sys
+import textwrap
 from pathlib import Path
-
-import pytest
 
 
 SCRIPT_PATH = Path(__file__).resolve().parent / "check_events.py"
@@ -26,11 +25,8 @@ def _load_check_events():
 check_events = _load_check_events()
 
 
-VALID_PAYLOAD = "(address, i128)"
-
-
 def _write(path: Path, text: str) -> Path:
-    path.write_text(text, encoding="utf-8")
+    path.write_text(textwrap.dedent(text).strip() + "\n", encoding="utf-8")
     return path
 
 
@@ -38,79 +34,88 @@ def test_distinct_topics_with_valid_payloads_pass(tmp_path):
     rust = _write(
         tmp_path / "events.rs",
         """
-        pub fn emit_transfer() {
-            env.events().publish((symbol_short!("transfer"),), (from, amount));
+        #[contractevent]
+        pub struct Transfer {
+            #[topic]
+            pub from: Address,
+            pub amount: i128,
         }
 
-        pub fn emit_mint() {
-            env.events().publish((symbol_short!("mint"),), (to, amount));
+        #[contractevent]
+        pub struct Mint {
+            #[topic]
+            pub to: Address,
+            pub amount: i128,
         }
         """,
     )
     docs = _write(
         tmp_path / "EVENTS.md",
         """
-        | Topic | Payload |
-        | --- | --- |
-        | transfer | (address, i128) |
-        | mint | (address, i128) |
+        ### Transfer
+
+        | Kind | Field | Type |
+        | --- | --- | --- |
+        | topic | from | Address |
+        | data | amount | i128 |
+
+        ### Mint
+
+        | Kind | Field | Type |
+        | --- | --- | --- |
+        | topic | to | Address |
+        | data | amount | i128 |
         """,
     )
 
-    result = check_events.check(rust_path=rust, docs_path=docs)
-    assert result.duplicates == []
-    assert result.ok
+    source_events, source_duplicates = check_events.parse_rust_events(rust.read_text())
+    doc_events, doc_duplicates = check_events.parse_doc_events(docs.read_text())
+    assert source_duplicates == []
+    assert doc_duplicates == []
+    assert check_events.compare(source_events, doc_events) == []
 
 
 def test_duplicate_documentation_rows_are_reported(tmp_path):
-    rust = _write(
-        tmp_path / "events.rs",
-        """
-        pub fn emit_transfer() {
-            env.events().publish((symbol_short!("transfer"),), (from, amount));
-        }
-        """,
-    )
     docs = _write(
         tmp_path / "EVENTS.md",
         """
-        | Topic | Payload |
-        | --- | --- |
-        | transfer | (address, i128) |
-        | transfer | (address, i128) |
+        ### Transfer
+
+        | Kind | Field | Type |
+        | --- | --- | --- |
+        | topic | from | Address |
+        | data | amount | i128 |
+        | data | amount | i128 |
         """,
     )
 
-    result = check_events.check(rust_path=rust, docs_path=docs)
-    assert not result.ok
-    assert any("transfer" in d.message for d in result.duplicates)
-    # Duplicate must be reported with a source location (line number).
-    assert all(d.line is not None for d in result.duplicates)
+    _, duplicates = check_events.parse_doc_events(docs.read_text())
+    assert len(duplicates) == 1
+    assert "amount" in duplicates[0]
+    assert "docs/CONTRACTS.md:" in duplicates[0]
 
 
-def test_duplicate_discriminator_definitions_are_reported(tmp_path):
+def test_duplicate_event_definitions_are_reported(tmp_path):
     rust = _write(
         tmp_path / "events.rs",
         """
-        pub fn emit_transfer() {
-            env.events().publish((symbol_short!("transfer"),), (from, amount));
+        #[contractevent]
+        pub struct Transfer {
+            #[topic]
+            pub from: Address,
+            pub amount: i128,
         }
 
-        pub fn emit_transfer_again() {
-            env.events().publish((symbol_short!("transfer"),), (from, amount));
+        #[contractevent]
+        pub struct Transfer {
+            #[topic]
+            pub from: Address,
+            pub amount: i128,
         }
         """,
     )
-    docs = _write(
-        tmp_path / "EVENTS.md",
-        """
-        | Topic | Payload |
-        | --- | --- |
-        | transfer | (address, i128) |
-        """,
-    )
 
-    result = check_events.check(rust_path=rust, docs_path=docs)
-    assert not result.ok
-    assert any("transfer" in d.message for d in result.duplicates)
-    assert all(d.line is not None for d in result.duplicates)
+    _, duplicates = check_events.parse_rust_events(rust.read_text(), "events.rs")
+    assert len(duplicates) == 1
+    assert "`Transfer`" in duplicates[0]
+    assert "events.rs:" in duplicates[0]
