@@ -29,11 +29,11 @@ Versions follow [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`)
 ### vault-registry
 
 #### Added
-- `retire(id)` — admin-only entrypoint that permanently marks a resource as
-  retired (`Resource.retired = true`).  Retired resources are excluded from
-  `list` and can no longer be mutated by their creator.  Emits
-  `("retire", id)`.
-- `("retire", id)` event added to the Events table in `docs/CONTRACTS.md`.
+- `retire_resource(id)` — admin-only entrypoint that permanently marks a
+  resource as retired (`Resource.retired = true`). Retired resources are
+  excluded from `list` and can no longer be mutated by their creator.
+- `ResourceRetiredEvent` — emitted with topics `("retire", id)` and the admin
+  address as event data; added to the Events table in `docs/CONTRACTS.md`.
 
 ### access-lease
 

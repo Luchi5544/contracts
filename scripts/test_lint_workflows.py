@@ -183,6 +183,74 @@ def test_reusable_job_mixed_with_runner_fails(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# Issue #296: step entries that cannot execute must be rejected
+# ---------------------------------------------------------------------------
+
+
+def test_scalar_step_entry_fails(tmp_path):
+    """A plain string step entry cannot execute and must be rejected."""
+    _write(
+        tmp_path,
+        "ci.yml",
+        """\
+        name: CI
+        on: push
+        jobs:
+          build:
+            runs-on: ubuntu-latest
+            steps:
+              - echo hi
+        """,
+    )
+    errors = lint_workflows.lint(tmp_path)
+    assert errors, "expected an error for a scalar step entry"
+    assert any("build" in e and "0" in e for e in errors), (
+        f"error should name the job and step index; got: {errors}"
+    )
+
+
+def test_name_only_step_entry_fails(tmp_path):
+    """A step mapping with neither run nor uses cannot execute."""
+    _write(
+        tmp_path,
+        "ci.yml",
+        """\
+        name: CI
+        on: push
+        jobs:
+          build:
+            runs-on: ubuntu-latest
+            steps:
+              - name: noop
+        """,
+    )
+    errors = lint_workflows.lint(tmp_path)
+    assert errors, "expected an error for a name-only step entry"
+    assert any("build" in e and "0" in e for e in errors), (
+        f"error should name the job and step index; got: {errors}"
+    )
+
+
+def test_normal_shell_step_passes(tmp_path):
+    """A step with a run command is valid and must produce no errors."""
+    _write(
+        tmp_path,
+        "ci.yml",
+        """\
+        name: CI
+        on: push
+        jobs:
+          build:
+            runs-on: ubuntu-latest
+            steps:
+              - run: echo hi
+        """,
+    )
+    errors = lint_workflows.lint(tmp_path)
+    assert errors == [], f"unexpected errors: {errors}"
+
+
+# ---------------------------------------------------------------------------
 # YAML parse error
 # ---------------------------------------------------------------------------
 
