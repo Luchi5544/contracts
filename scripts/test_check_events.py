@@ -6,6 +6,7 @@ payloads (issue #242).
 """
 
 import importlib.util
+import re
 import sys
 import textwrap
 from pathlib import Path
@@ -92,7 +93,7 @@ def test_duplicate_documentation_rows_are_reported(tmp_path):
     _, duplicates = check_events.parse_doc_events(docs.read_text())
     assert len(duplicates) == 1
     assert "amount" in duplicates[0]
-    assert "docs/CONTRACTS.md:" in duplicates[0]
+    assert re.search(r"docs/CONTRACTS\.md:\d+", duplicates[0])
 
 
 def test_duplicate_event_definitions_are_reported(tmp_path):
